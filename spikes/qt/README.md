@@ -10,6 +10,10 @@ between the Consultant and Project folders, a tabbed **Notes + Editor**, and **s
 routing controls**. Not an IDE, not a launcher app, not a
 settings application.
 
+> **Using ArchiDev2?** Start with the task-based [user guide](../../docs/user-guide.md). This file
+> is the technical reference: how the native app is built, why it behaves as it does, and what
+> has been tested.
+
 ```
 ┌──────────────────────────────────────────┬────────────────────────────────────┐
 │ Consultant: [prof ▾][New][Resume…][Hide] │ Developer: [prof ▾][New][Resume…]  │
@@ -265,6 +269,7 @@ selected profile's program is `codex` or `claude` (by file name, so custom profi
   narrows the list.
 - **Nothing is preselected.** *Resume Selected Conversation* stays disabled until you pick a
   row, Enter in the filter box does nothing, and Cancel leaves the running session untouched.
+  Double-clicking a row resumes it, like picking it and clicking the button.
 - The chosen ID must be a UUID and is passed as one argv entry, never through a shell:
   - Codex: `codex resume <profile arguments> <id>` (so `--no-alt-screen` is kept)
   - Claude: `claude <profile arguments> --resume <id>`
@@ -354,6 +359,36 @@ Shift+click to extend an existing selection is not offered: QTermWidget 1.4.0's 
 `setSelectionStart` always switches to rectangular selection, and its selection anchor is
 private.
 
+**Drag-and-drop is closed off in the AI panes.** In QTermWidget 1.4.0,
+`TerminalDisplay::mousePressEvent` turns a left press on selected text into a pending drag
+(`diPending`). Because `_ctrlDrag` is false, no modifier avoids that. Moving past the drag distance
+then calls `doDrag()`, which drags the X11 PRIMARY text. `dropEvent()` sends dropped text to the
+program with `sendStringToEmu()`. It honours `setTrimPastedTrailingNewlines` and
+`setConfirmMultilinePaste` (ArchiDev2 disables the latter), but it **never calls
+`bracketText()`**, so every interior line break reaches the program as a bare CR, i.e. Enter.
+Routing and Ctrl+V both bracket. Before the fix, dragging a selected three-line block within the
+Consultant pane delivered `A\rB\rC` unbracketed, and dragging two lines from Notes onto it did the
+same and removed them from Notes (the drop was accepted as a move). A file URL drop can carry a raw
+line break too (see below).
+
+`TerminalSelectionFilter` now has two guards, in the Consultant and Developer panes only:
+- **Press while a selection exists.** It first sends a synthetic Shift press and release at the
+  same point. On selected text, the press only arms the drag, and the release takes QTermWidget's
+  own "pending drag never confirmed" path. That path clears the selection and sends no mouse
+  report. Elsewhere, the pair is an empty click. The real press then starts an ordinary selection.
+  QTermWidget has no public `clearSelection()`, and `setSelectionStart()` forces block mode, so this
+  is the clean way in. The step is skipped for one double-click interval after a double click,
+  where QTermWidget treats the press as a triple click.
+- **Drops.** Every drag-enter, drag-move and drop event is ignored, and the status line explains
+  why. URL drops are refused too: for a local file `dropEvent()` inserts `url.path()`, the
+  decoded path, inside single quotes, and quoting does not neutralise a line break.
+  `file:///…/evil%0Aecho%20pwned.txt` decodes to a path containing LF, which the unfixed build
+  delivered to the program as a raw `\n`. Rather than filter MIME types, the AI panes take no
+  drops at all.
+
+The Project Shell has no selection filter and keeps QTermWidget's behaviour, including
+unbracketed text drops.
+
 Dragging past the top or bottom edge of a terminal scrolls its history and keeps extending the
 selection while the pointer stays outside, so a selection can span many screens. That only works
 for text the terminal actually holds. The alternate screen has no history: a program drawing
@@ -432,6 +467,10 @@ Each root keeps its own:
 
 **Explorer navigation never changes a terminal's working directory**; it only changes the view.
 The active root is saved as `root=`.
+
+The view's top folder changes only through **Parent**, the root buttons and a saved `*_current`.
+Subfolders expand in place in the tree; there is no "go into folder". The stock
+`QFileSystemModel` filter is used, so hidden files (including `.archidev2.ini`) are not listed.
 
 **Open** opens the selected file in its own editor tab; double-clicking does the same. Notes is
 never replaced.
@@ -530,7 +569,11 @@ muted. Terminals use the installed **`WhiteOnBlack`** scheme (verified in
 
 Splitter proportions, explorer visibility, the active root, and each root's folder and sort mode
 are stored in `[layout]` and `[explorers]`. They are written **once on close** rather than
-continuously while navigating or dragging. A saved folder that no longer exists, or falls outside
+continuously while navigating or dragging. `ProjectConfig::set()` only queues a value; the queue
+(including a profile chosen for New Session or Resume and a changed `--consultant-dir`) is written
+by `sync()` from `closeEvent`. `sync()` re-reads the file first and replaces only queued keys, so
+hand edits to other keys made while the window is open survive. A window killed by a signal
+writes nothing. A saved folder that no longer exists, or falls outside
 a bounded root, reverts to that root.
 
 Older INIs carry `bottom_project_files` and `bottom_notes`, plus `consultant_visible` and
@@ -581,15 +624,75 @@ Codex's own startup "Update available" dialog was open for the first insert. Cod
 the text while the dialog was up, and the text never reached its prompt. The status line flagged
 this with the "has not redrawn" warning. After the dialog was skipped, the same insert worked.
 
-## Needs your eyes
+### Documentation capture checks (2026-11-27)
 
-The three-terminal layout and proportions; the dark theme and whether the active-surface border
-reads clearly; the Files explorer's width and root switch with your real folders; the tabbed
-editor with your own files (colouring, find, unsaved markers); collapse/restore; the notes flow
-including the creation prompt; restarting into **real** Codex/Claude sessions from the dropdowns; routing
-between all four surfaces by hand; multiline safety in a live AI prompt; and modal dialog
-readability. In your normal window: edge-drag speed and wheel-while-dragging with your own
-mouse or touchpad, and Resume… into a real conversation in each role.
+While capturing the user-guide screenshots, a fresh build of `main` (clean, no warnings) ran in a
+disposable project on a separate Xephyr display. A sandbox mapped the project to `/mnt/demo` with
+its own `HOME`, and stand-in programs ran in place of the AIs. Checked:
+- first run: missing project (exit 2), no Consultant directory without a TTY (template written,
+  exit 3), bad `--consultant-dir` (exit 2), and the TTY prompt writing `consultant_directory`;
+- a missing CLI leaves its pane empty with `executable not found … session unchanged`;
+- New Session confirmation and restart for both roles;
+- opening files from Files, editor → Developer routing, and Consultant → Notes while a file tab
+  was active;
+- File actions: a quoted path with a space into Shell, file contents into Consultant, not
+  submitted;
+- Ctrl+C with a selection copied without interrupting, Ctrl+C with none interrupted, Ctrl+V and
+  right-click Copy selection worked;
+- the Resume dialog listing demo Codex records, Cancel, and resume relaunching with
+  `resume <profile arguments> <id>`;
+- root switching with folder and selection memory, Parent above the Consultant root and disabled
+  at the Project root;
+- the close prompt for an unsaved tab, and Cancel keeping the window open.
+
+Harness note: the first Xephyr instance delivered Ctrl combinations to terminals but not plain
+keys. Restarting Xephyr with an explicit keymap fixed it. It was not an app issue.
+
+### Drag-and-drop fix checks (2026-11-27)
+
+Same disposable setup. Consultant and Developer ran a recorder that enables bracketed paste and
+logs every input byte. The unfixed binary reproduced the problem first:
+- single line selected, then dragged from inside: the text was typed into the prompt;
+- three lines: `A\rB\rC` arrived unbracketed;
+- two lines dragged from Notes onto Consultant: arrived unbracketed and were removed from Notes.
+
+With the fix, on the same steps:
+- single line and three lines: **0 bytes** received, and a new selection started at the press
+  point; Ctrl+C copied the new selection;
+- Notes → Consultant drop: refused with the status message, 0 bytes, Notes unchanged.
+
+Unchanged behaviour, rechecked:
+- routing a three-line selection (bracketed) and Ctrl+V of two lines (bracketed);
+- double-click word, triple-click line;
+- edge-drag (310 lines in 2.5 s);
+- wheel-while-dragging, including a drag started inside an existing selection (44 lines for 15
+  notches, no bytes sent);
+- the Project Shell still inserting a dragged selection at its prompt.
+
+Follow-up after review (same day): file URL drops were still accepted, so the filter now refuses
+every drop. A small GTK drag source on the test display offered one-line text, three-line text
+and `text/uri-list` with `file:///mnt/demo/project/evil%0Aecho%20pwned.txt`. Against the unfixed
+binary, the URL drop delivered `'/mnt/demo/project/evil\necho pwned.txt' ` to the Consultant
+recorder and the text drops arrived unbracketed, which shows the harness really delivers drops.
+Against the final build:
+- all three drops onto Consultant and onto Developer: **0 bytes**, refusal message shown;
+- Notes → Consultant: refused, 0 bytes, Notes unchanged;
+- pressing inside a single-line and a three-line selection and dragging: 0 bytes, new selection
+  from the press point;
+- routing three lines and Ctrl+V of two lines into Developer: both bracketed;
+- the one-line text drop onto the Project Shell: typed at its prompt, as before.
+
+Edge-drag, wheel-while-dragging and double/triple click were not rerun after the follow-up; that
+code did not change. Not exercised: a real file manager as drag source, real Codex or Claude, and
+a physical mouse or touchpad.
+
+## Hands-on status
+
+On 2026-11-27 the user reported that these work in normal use: the restarted app, Ctrl+C/V and
+routing with real Claude, the tabbed editor with real files, the project picker and desktop
+action, edge dragging and wheel selection, and Resume in both roles. The user finds the two-item
+right-click menu in the AI panes a little sparse; that's a possible improvement, not a fault.
+Still untested: Wayland, and files near the 8 MB editor limit.
 
 ## Known limitations
 
@@ -610,6 +713,11 @@ mouse or touchpad, and Resume… into a real conversation in each role.
   but a CLI that redraws anyway would not trigger the warning.
 - Resume lists only the role's own working directory and cannot tell whether a conversation is
   open in another terminal.
+- The Project Shell keeps QTermWidget's drag-and-drop. Text dropped on it, or dragged from its
+  own selection, is typed unbracketed, so a multi-line drop runs lines. Text dragged out of Notes
+  onto it is moved, not copied.
+- The Files view's top folder cannot be moved into a subfolder, and hidden files are not listed.
+- The AI-pane right-click menu offers only Copy selection and Paste.
 
 ## Attribution and licensing
 

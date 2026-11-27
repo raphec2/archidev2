@@ -10,12 +10,14 @@
 #include "Theme.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QCursor>
 #include <QDir>
+#include <QDropEvent>
 #include <QElapsedTimer>
 #include <QEvent>
 #include <QFontMetrics>
@@ -88,12 +90,31 @@ static const int kAiHistoryLines = 20000;           // QTermWidget default is 10
 // QTermWidget only extends a selection on mouse movement. After each wheel
 // step during a drag the filter replays the pointer position, so
 // "hold the button, wheel, release" selects across any number of screens.
+//
+// QTermWidget 1.4.0 turns a press on already-selected text into a pending
+// drag-and-drop (TerminalDisplay::mousePressEvent, diPending; _ctrlDrag is
+// false, so no modifier avoids it). Dropping that text - or any text dragged
+// in from Notes or another application - goes through dropEvent(), which
+// sends it as typed input WITHOUT bracketText(): every line break arrives as a
+// bare CR, which an AI CLI reads as Enter. Two guards close that path in the
+// AI panes:
+//  - A press while a selection exists is preceded by a synthetic press and
+//    release at the same point. Inside the selection QTermWidget's own
+//    release path cancels the pending drag and clears the selection; outside
+//    it the pair is an empty click. The real press then starts an ordinary new
+//    selection. Skipped inside the triple-click window so a triple click still
+//    selects the whole line.
+//  - Every drop is refused, text and URLs alike. A URL drop is not safe
+//    either: QTermWidget inserts the decoded local path, and a file URL with
+//    %0A decodes to a path containing a line break, which is sent raw.
 class TerminalSelectionFilter final : public QObject {
 public:
     struct Hooks {
         std::function<void()> dragPastEdge;     // once per drag
         std::function<void()> selectionDone;    // after each left release
         std::function<void(const QPoint &)> contextMenu;
+        std::function<bool()> hasSelection;
+        std::function<void()> dropRefused;      // once per drag that enters
     };
 
     TerminalSelectionFilter(QWidget *display, Hooks hooks)
@@ -106,6 +127,12 @@ protected:
     bool eventFilter(QObject *target, QEvent *event) override {
         if (m_forwarding || target != m_display) return false;
         if (event->type() == QEvent::ContextMenu) return true;
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove
+            || event->type() == QEvent::Drop) {
+            static_cast<QDropEvent *>(event)->ignore();   // base of the enter/move events too
+            if (event->type() == QEvent::DragEnter && m_hooks.dropRefused) m_hooks.dropRefused();
+            return true;
+        }
         if (event->type() == QEvent::Wheel) {
             // Let QTermWidget scroll first, then re-extend to the pointer.
             if (m_dragging) QTimer::singleShot(0, this, [this] { replayPointer(0); });
@@ -132,7 +159,15 @@ protected:
         const bool outside = mouse->pos().y() < 0 || mouse->pos().y() >= m_display->height();
         switch (event->type()) {
         case QEvent::MouseButtonPress:
+            if (mouse->button() == Qt::LeftButton && !inTripleClickWindow()
+                && m_hooks.hasSelection && m_hooks.hasSelection())
+                clearSelectionAt(*mouse);
+            m_dragging = true;
+            m_edgeReported = false;
+            m_edgeTimer.stop();
+            break;
         case QEvent::MouseButtonDblClick:
+            m_sinceDoubleClick.start();
             m_dragging = true;
             m_edgeReported = false;
             m_edgeTimer.stop();
@@ -166,6 +201,27 @@ protected:
     }
 
 private:
+    // QTermWidget treats the next left press as a triple click for one
+    // double-click interval after a double click.
+    bool inTripleClickWindow() const {
+        return m_sinceDoubleClick.isValid()
+            && m_sinceDoubleClick.elapsed() < QApplication::doubleClickInterval();
+    }
+
+    // Press and release at the same point. A press on selected text only arms
+    // QTermWidget's drag; the release then cancels it and clears the selection
+    // without sending anything to the program. Elsewhere the pair is an empty
+    // click, which also clears the selection.
+    void clearSelectionAt(const QMouseEvent &at) {
+        QScopedValueRollback<bool> forwarding(m_forwarding, true);
+        QMouseEvent press(QEvent::MouseButtonPress, at.localPos(), at.windowPos(), at.screenPos(),
+                          Qt::LeftButton, Qt::LeftButton, at.modifiers() | Qt::ShiftModifier, at.source());
+        QCoreApplication::sendEvent(m_display, &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, at.localPos(), at.windowPos(), at.screenPos(),
+                            Qt::LeftButton, Qt::NoButton, at.modifiers() | Qt::ShiftModifier, at.source());
+        QCoreApplication::sendEvent(m_display, &release);
+    }
+
     // A held-button move at the current pointer, pushed `extraPx` further out.
     void replayPointer(int extraPx) {
         if (!m_dragging || !(QGuiApplication::mouseButtons() & Qt::LeftButton)) {
@@ -195,6 +251,7 @@ private:
     Hooks m_hooks;
     QTimer m_edgeTimer;
     QElapsedTimer m_outsideFor;
+    QElapsedTimer m_sinceDoubleClick;
     bool m_forwarding = false;
     bool m_dragging = false;
     bool m_edgeReported = false;
@@ -648,6 +705,12 @@ bool MainWindow::launchTerm(Term &t, Surface which, const AiProfile &p, const QS
                     QAction *chosen = menu.exec(at);
                     if (chosen == copy) copyTerminalSelection(t, which);
                     else if (chosen == paste) pasteTerminalClipboard(t, which);
+                };
+                hooks.hasSelection = [&t] { return t.term && !t.term->selectedText(true).isEmpty(); };
+                hooks.dropRefused = [this, which] {
+                    say(QStringLiteral("%1 does not accept drops: a drop would send its line breaks "
+                                       "as Enter. Use the routing buttons or Ctrl+V instead.")
+                            .arg(kName[which]), "warn");
                 };
                 child->installEventFilter(new TerminalSelectionFilter(child, std::move(hooks)));
                 break;
